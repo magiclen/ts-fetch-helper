@@ -5,11 +5,6 @@ Fetch Helper
 
 This package provides some useful utilities and functions for using the Fetch API.
 
-## Requirements
-
-- Node.js 24 or later
-- Or a modern browser that supports `AbortSignal.any`
-
 ## Usage
 
 ```typescript
