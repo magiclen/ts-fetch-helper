@@ -19,7 +19,7 @@
         "typeCheck": true,
         "reportUnusedDisableDirectives": "error",
     },
-    "ignorePatterns": ["dist"],
+    "ignorePatterns": ["dist/**"],
     "rules": {
         // correctness
         "typescript/no-floating-promises": [
