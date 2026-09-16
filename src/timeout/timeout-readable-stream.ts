@@ -1,61 +1,105 @@
 import type { TimeoutAbort } from "./timeout-abort.ts";
 
 /**
- * Creates a new `ReadableStream` that monitors and handles timeouts using the provided
- * `TimeoutAbort` instance.
+ * Wraps a request body so that the idle timer is restarted each time `fetch` takes a chunk.
  *
- * The stream is wrapped in a `TransformStream` which resets the timeout on each chunk and clears it
- * when the stream is flushed.
- *
- * @template T The type of the stream's data.
- * @param {ReadableStream<T>} stream The original `ReadableStream` to be monitored.
- * @param {TimeoutAbort} timeoutAbort An instance of `TimeoutAbort` used to manage timeouts and
- *   abort signals.
- * @param {number | null} [timeout] The timeout duration in milliseconds to be reset on each chunk.
- * @param {boolean} [terminateTimeoutAbort] Terminate `timeoutAbort` when the stream is at the end.
- * @returns {ReadableStream<T>} A new `ReadableStream` that applies the timeout management.
+ * The idle timer keeps running after the last chunk, so the time spent waiting for the response
+ * headers is also covered.
  */
-export const createTimeoutReadableStream = <T>(
-    stream: ReadableStream<T>,
+export const createRequestBodyStream = (
+    source: ReadableStream<Uint8Array>,
     timeoutAbort: TimeoutAbort,
-    timeout?: number | null,
-    terminateTimeoutAbort = false,
-): ReadableStream<T> => {
-    const endTimeoutAbort = (): void => {
-        if (terminateTimeoutAbort) {
-            timeoutAbort.abort();
-        } else {
-            timeoutAbort.clearTimeout();
-        }
-    };
+): ReadableStream<Uint8Array> => {
+    const reader = source.getReader();
 
-    let monitoredStream;
+    return new ReadableStream<Uint8Array>(
+        {
+            pull: async (controller): Promise<void> => {
+                const result = await reader.read();
 
-    if (typeof timeout !== "number") {
-        monitoredStream = new TransformStream<T, T>({
-            start: (): void => {
-                timeoutAbort.clearTimeout();
-            },
-            flush: (controller): void => {
-                endTimeoutAbort();
-                controller.terminate();
-            },
-        });
-    } else {
-        monitoredStream = new TransformStream<T, T>({
-            start: (): void => {
-                timeoutAbort.resetTimeout(timeout);
-            },
-            transform: (chunk, controller): void => {
-                timeoutAbort.resetTimeout(timeout);
-                controller.enqueue(chunk);
-            },
-            flush: (controller): void => {
-                endTimeoutAbort();
-                controller.terminate();
-            },
-        });
-    }
+                timeoutAbort.resetIdleTimeout();
 
-    return stream.pipeThrough(monitoredStream);
+                if (result.done) {
+                    controller.close();
+                } else {
+                    controller.enqueue(result.value);
+                }
+            },
+            cancel: (reason): Promise<void> => reader.cancel(reason),
+        },
+        { highWaterMark: 0 },
+    );
+};
+
+/**
+ * Wraps a response body so that the idle timer only runs while waiting for data from the network.
+ *
+ * All timers are stopped when the body ends, fails, or is canceled.
+ */
+export const createResponseBodyStream = (
+    source: ReadableStream<Uint8Array>,
+    timeoutAbort: TimeoutAbort,
+    signal: AbortSignal,
+): ReadableStream<Uint8Array> => {
+    const reader = source.getReader();
+
+    return new ReadableStream<Uint8Array>(
+        {
+            pull: async (controller): Promise<void> => {
+                timeoutAbort.resetIdleTimeout();
+
+                let result: ReadableStreamReadResult<Uint8Array>;
+
+                try {
+                    result = await reader.read();
+                } catch (error) {
+                    timeoutAbort.dispose();
+
+                    // Prefer the abort reason, so a timeout is reported as a `TimeoutError` in every runtime.
+                    throw signal.aborted ? (signal.reason as unknown) : error;
+                }
+
+                timeoutAbort.clearIdleTimeout();
+
+                if (result.done) {
+                    timeoutAbort.dispose();
+
+                    controller.close();
+                } else {
+                    controller.enqueue(result.value);
+                }
+            },
+            cancel: async (reason): Promise<void> => {
+                timeoutAbort.dispose();
+
+                await reader.cancel(reason);
+            },
+        },
+        { highWaterMark: 0 },
+    );
+};
+
+/** Creates a `ReadableStream` from an `AsyncIterable`, such as a Node.js `Readable`. */
+export const createStreamFromAsyncIterable = (
+    iterable: AsyncIterable<Uint8Array>,
+): ReadableStream<Uint8Array> => {
+    const iterator = iterable[Symbol.asyncIterator]();
+
+    return new ReadableStream<Uint8Array>(
+        {
+            pull: async (controller): Promise<void> => {
+                const result = await iterator.next();
+
+                if (result.done === true) {
+                    controller.close();
+                } else {
+                    controller.enqueue(result.value);
+                }
+            },
+            cancel: async (reason): Promise<void> => {
+                await iterator.return?.(reason);
+            },
+        },
+        { highWaterMark: 0 },
+    );
 };

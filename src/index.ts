@@ -1,224 +1,148 @@
-import { TimeoutAbort, createTimeoutReadableStream } from "./timeout/index.ts";
+import { TimeoutAbort } from "./timeout/timeout-abort.ts";
+import {
+    createRequestBodyStream,
+    createResponseBodyStream,
+    createStreamFromAsyncIterable,
+} from "./timeout/timeout-readable-stream.ts";
+import { TimeoutResponse } from "./timeout/timeout-response.ts";
 
-export * from "./node.ts";
+export { TimeoutError, isAbortError, isTimeoutError } from "./timeout/timeout-error.ts";
+export type { TimeoutErrorKind } from "./timeout/timeout-error.ts";
 
-export * from "./timeout/index.ts";
-
-/** Interface defining options for managing timeouts in a fetch request. */
+/** Timeout options for `timeoutFetch`. Use `null` or `undefined` to disable a timeout. */
 export interface TimeoutOptions {
-    /** Request timeout in milliseconds. This will set a maximum lifespan for the request. */
+    /** The maximum time in milliseconds for the whole request, including reading the response body. */
     requestTimeout?: number | null;
 
     /**
-     * Idle timeout in milliseconds. Resets each time data is received, aborting the request if no
-     * data is received within the specified duration.
+     * The maximum time in milliseconds to wait for the next progress, such as sending a chunk of
+     * the request body, receiving the response headers, or receiving a chunk of the response body.
      */
     idleTimeout?: number | null;
 }
 
-/** Class representing a response object with optional timeout management for its body stream. */
-export class TimeoutResponse {
-    private cachedBody?: ReadableStream<Uint8Array> | null;
+/** Options for `timeoutFetch`. */
+export type TimeoutRequestInit = Omit<RequestInit, "body" | "duplex"> &
+    TimeoutOptions & {
+        /** The request body. An `AsyncIterable` such as a Node.js `Readable` is also accepted. */
+        body?: BodyInit | AsyncIterable<Uint8Array> | null;
 
-    /** You should not new a `TimeoutResponse` on your own. */
-    constructor(
-        private readonly response: Response,
-        private timeoutAbort?: TimeoutAbort,
-        private readonly createBody?: () => ReadableStream<Uint8Array>,
-    ) {}
+        /** It must be `"half"` when the body is a stream. It is set automatically if omitted. */
+        duplex?: "half";
+    };
 
-    /** Getter for response headers. */
-    get headers(): Headers {
-        return this.response.headers;
+// the maximum delay of `setTimeout`
+const MAX_TIMEOUT = 2_147_483_647;
+
+const validateTimeout = (name: string, timeout: number | null | undefined): number | undefined => {
+    if (typeof timeout !== "number") {
+        return undefined;
     }
 
-    /** Getter for the `ok` status of the response. */
-    get ok(): boolean {
-        return this.response.ok;
+    if (!(timeout >= 0 && timeout <= MAX_TIMEOUT)) {
+        throw new RangeError(`\`${name}\` must be from 0 to ${MAX_TIMEOUT}, but it is ${timeout}.`);
     }
 
-    /** Getter for whether the response was redirected. */
-    get redirected(): boolean {
-        return this.response.redirected;
-    }
+    return timeout;
+};
 
-    /** Getter for the response status code. */
-    get status(): number {
-        return this.response.status;
-    }
+const isReadableStream = (value: unknown): value is ReadableStream<Uint8Array> =>
+    value instanceof ReadableStream;
 
-    /** Getter for the status text of the response. */
-    get statusText(): string {
-        return this.response.statusText;
-    }
-
-    /** Getter for the response type. */
-    get type(): ResponseType {
-        return this.response.type;
-    }
-
-    /** Getter for the response URL. */
-    get url(): string {
-        return this.response.url;
-    }
-
-    /**
-     * If you want to cancel the body, use this function instead of `body.cancel()` or
-     * `body.getReader().cancel()`.
-     */
-    async cancelBody(): Promise<void> {
-        if (typeof this.cachedBody !== "undefined") {
-            if (this.cachedBody !== null) {
-                await this.cachedBody.cancel();
-            }
-        } else if (this.response.body) {
-            await this.response.body.cancel();
-        }
-
-        if (typeof this.timeoutAbort !== "undefined") {
-            this.timeoutAbort.abort();
-        }
-    }
-
-    /**
-     * Getter for the body stream of the response. If `createBody` is provided, it will be used to
-     * create a body stream with timeout management.
-     */
-    get body(): ReadableStream<Uint8Array> | null {
-        if (typeof this.cachedBody === "undefined") {
-            if (typeof this.createBody !== "undefined") {
-                this.cachedBody = this.createBody();
-            } else {
-                this.cachedBody = this.response.body;
-            }
-        }
-
-        return this.cachedBody;
-    }
-
-    /** Getter for whether the body has already been used. */
-    get bodyUsed(): boolean {
-        return this.response.bodyUsed;
-    }
-
-    /**
-     * Reads and returns the body content as a string.
-     *
-     * @returns {Promise<string>} The body content in text form.
-     */
-    async text(): Promise<string> {
-        if (this.body === null) {
-            return "";
-        }
-
-        const reader = this.body.getReader();
-        const decoder = new TextDecoder();
-
-        let text = "";
-
-        for (;;) {
-            const { done, value } = await reader.read();
-
-            if (done) {
-                break;
-            }
-
-            text += decoder.decode(value, { stream: true });
-        }
-
-        return text;
-    }
-
-    /**
-     * Reads and parses the body content as JSON.
-     *
-     * @returns {Promise<unknown>} The parsed JSON value.
-     */
-    async json(): Promise<unknown> {
-        const text = await this.text();
-
-        const value: unknown = JSON.parse(text);
-
-        return value;
-    }
-}
-
-/** Options for the fetch request, including request timeout and idle timeout. */
-export type TimeoutRequestInit = Omit<RequestInit, "signal" | "duplex"> &
-    TimeoutOptions & { duplex?: "half" };
+const isAsyncIterable = (value: unknown): value is AsyncIterable<Uint8Array> =>
+    typeof value === "object" && value !== null && Symbol.asyncIterator in value;
 
 /**
- * A utility function to perform a fetch request with optional request and idle timeouts.
+ * Performs a `fetch` request with optional request and idle timeouts.
  *
- * @param {string | URL} input The URL or request input for the fetch.
- * @param {TimeoutRequestInit} [init] Options for the fetch request, including request timeout and
- *   idle timeout.
- * @returns {Promise<TimeoutResponse>} A `TimeoutResponse` instance wrapping the fetch response.
- * @throws {AbortError} If the request is aborted due to a timeout.
+ * The returned `Response` can be used as usual. If the body is not going to be read, call
+ * `response.body?.cancel()` to release the connection and the timers.
+ *
+ * @throws {TimeoutError} If `requestTimeout` or `idleTimeout` is exceeded. The body methods of the
+ *   response can also throw it.
+ * @throws {RangeError} If a timeout is not from 0 to 2147483647.
  */
 export const timeoutFetch = async (
-    input: string | URL,
-    init?: TimeoutRequestInit,
-): Promise<TimeoutResponse> => {
-    if (
-        typeof init === "undefined" ||
-        (typeof init.idleTimeout === "undefined" && typeof init.requestTimeout === "undefined")
-    ) {
-        const response = await fetch(input, init);
+    input: RequestInfo | URL,
+    init: TimeoutRequestInit = {},
+): Promise<Response> => {
+    const { requestTimeout, idleTimeout, body, duplex, ...rest } = init;
 
-        return new TimeoutResponse(response);
+    const validRequestTimeout = validateTimeout("requestTimeout", requestTimeout);
+    const validIdleTimeout = validateTimeout("idleTimeout", idleTimeout);
+
+    let requestBody: BodyInit | null | undefined =
+        isReadableStream(body) || !isAsyncIterable(body)
+            ? body
+            : createStreamFromAsyncIterable(body);
+
+    const requestInit: RequestInit & { duplex?: "half" } = {
+        ...rest,
+        duplex: duplex ?? (isReadableStream(requestBody) ? "half" : undefined),
+    };
+
+    if (typeof validRequestTimeout === "undefined" && typeof validIdleTimeout === "undefined") {
+        requestInit.body = requestBody;
+
+        return fetch(input, requestInit);
     }
 
-    const timeoutAbort = new TimeoutAbort(init.requestTimeout);
+    const timeoutAbort = new TimeoutAbort(validRequestTimeout, validIdleTimeout);
 
-    const options = init as RequestInit;
-    options.signal = timeoutAbort.signal;
+    const signals = [timeoutAbort.signal];
 
-    if (typeof init.idleTimeout === "number") {
-        if (options.body instanceof ReadableStream) {
-            options.body = createTimeoutReadableStream(
-                options.body,
-                timeoutAbort,
-                init.idleTimeout,
-            );
-        } else {
-            timeoutAbort.resetTimeout(init.idleTimeout);
-        }
+    if (typeof rest.signal === "object" && rest.signal !== null) {
+        signals.push(rest.signal);
     }
+
+    // `init.signal` replaces the signal of a `Request`, so it has to be combined as well
+    if (input instanceof Request) {
+        signals.push(input.signal);
+    }
+
+    const signal = AbortSignal.any(signals);
+
+    if (signal.aborted) {
+        timeoutAbort.dispose();
+    } else {
+        signal.addEventListener(
+            "abort",
+            () => {
+                timeoutAbort.dispose();
+            },
+            { once: true },
+        );
+    }
+
+    if (isReadableStream(requestBody)) {
+        requestBody = createRequestBodyStream(requestBody, timeoutAbort);
+    }
+
+    requestInit.body = requestBody;
+    requestInit.signal = signal;
+
+    timeoutAbort.resetIdleTimeout();
 
     let response: Response;
 
     try {
-        response = await fetch(input, options);
+        response = await fetch(input, requestInit);
     } catch (error) {
-        timeoutAbort.abort();
-        throw error;
+        timeoutAbort.dispose();
+
+        throw signal.aborted ? (signal.reason as unknown) : error;
     }
 
-    if (typeof init.idleTimeout === "number") {
-        if (!(options.body instanceof ReadableStream)) {
-            timeoutAbort.clearTimeout();
-        }
+    timeoutAbort.clearIdleTimeout();
+
+    if (response.body === null) {
+        timeoutAbort.dispose();
+
+        return response;
     }
 
-    let createBody;
-
-    if (response.body !== null) {
-        const body = response.body;
-
-        createBody = (): ReadableStream<Uint8Array> =>
-            createTimeoutReadableStream(body, timeoutAbort, init.idleTimeout, true);
-    } else {
-        timeoutAbort.abort();
-    }
-
-    return new TimeoutResponse(response, timeoutAbort, createBody);
+    return new TimeoutResponse(
+        response,
+        createResponseBodyStream(response.body, timeoutAbort, signal),
+    );
 };
-
-/**
- * Utility function to check if an error is of type `AbortError`.
- *
- * @param {Error} error The error to check.
- * @returns {boolean} `true` if the error is an `AbortError`, otherwise `false`.
- */
-export const isAbortError = (error: Error): boolean => error.name === "AbortError";

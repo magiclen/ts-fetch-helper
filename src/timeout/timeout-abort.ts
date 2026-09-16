@@ -1,111 +1,77 @@
+import { TimeoutError } from "./timeout-error.ts";
+
 /**
- * A class that manages timeouts and abort signals, allowing for both a lifespan timeout and a
- * resettable timeout.
- *
- * The class uses an `AbortController` to signal cancellation and provides methods to manage and
- * clear timeouts.
+ * Manages the request timer and the idle timer of a request, and aborts `signal` with a
+ * `TimeoutError` when one of them fires.
  */
 export class TimeoutAbort {
-    private readonly abortController = new AbortController();
+    readonly #controller = new AbortController();
+    readonly #idleTimeout: number | undefined;
 
-    private timeoutHandle: ReturnType<typeof setTimeout> | undefined;
-    private lifespanTimeoutHandle: ReturnType<typeof setTimeout> | undefined;
+    #requestTimer: ReturnType<typeof setTimeout> | undefined;
+    #idleTimer: ReturnType<typeof setTimeout> | undefined;
+    #disposed = false;
 
-    private aborted = false;
+    /** Starts the request timer if `requestTimeout` is set. */
+    constructor(requestTimeout?: number, idleTimeout?: number) {
+        this.#idleTimeout = idleTimeout;
 
-    /**
-     * Constructs a `TimeoutAbort` instance with an optional lifespan timeout.
-     *
-     * @param {number | null} [lifespan] The lifespan in milliseconds after which the instance will
-     *   be automatically aborted.
-     */
-    constructor(lifespan?: number | null) {
-        if (typeof lifespan === "number") {
-            this.lifespanTimeoutHandle = setTimeout(() => {
-                this.aborted = true;
-
-                if (typeof this.timeoutHandle !== "undefined") {
-                    clearTimeout(this.timeoutHandle);
-                }
-
-                this.abortController.abort();
-            }, lifespan);
+        if (typeof requestTimeout === "number") {
+            this.#requestTimer = setTimeout(() => {
+                this.#abort(new TimeoutError("request", requestTimeout));
+            }, requestTimeout);
         }
     }
 
-    /**
-     * Gets the `AbortSignal` associated with this instance.
-     *
-     * @returns {AbortSignal} The `AbortSignal` that allows for cancellation of operations.
-     */
+    /** The signal which is aborted when a timer fires. */
     get signal(): AbortSignal {
-        return this.abortController.signal;
+        return this.#controller.signal;
     }
 
     /**
-     * Checks if the instance has been aborted.
+     * Starts or restarts the idle timer.
      *
-     * @returns {boolean} `true` if the instance is aborted, otherwise `false`.
+     * It does nothing if `idleTimeout` is not set or this instance is disposed.
      */
-    get isAborted(): boolean {
-        return this.aborted;
-    }
+    resetIdleTimeout(): void {
+        const idleTimeout = this.#idleTimeout;
 
-    /**
-     * Resets the timeout to a new value, aborting if necessary.
-     *
-     * @param {number} newTimeout The new timeout duration in milliseconds.
-     * @returns {boolean} `true` if the timeout was successfully reset, `false` if the instance is
-     *   already aborted.
-     */
-    resetTimeout(newTimeout: number): boolean {
-        if (this.aborted) {
-            return false;
-        }
-
-        if (typeof this.timeoutHandle !== "undefined") {
-            clearTimeout(this.timeoutHandle);
-        }
-
-        this.timeoutHandle = setTimeout(() => {
-            this.aborted = true;
-            this.timeoutHandle = undefined;
-
-            if (typeof this.lifespanTimeoutHandle !== "undefined") {
-                clearTimeout(this.lifespanTimeoutHandle);
-            }
-
-            this.abortController.abort();
-        }, newTimeout);
-
-        return true;
-    }
-
-    /** Clears the currently set timeout, if any. */
-    clearTimeout(): void {
-        if (typeof this.timeoutHandle !== "undefined") {
-            clearTimeout(this.timeoutHandle);
-
-            this.timeoutHandle = undefined;
-        }
-    }
-
-    /** Aborts the instance immediately, clearing any active timeouts and signaling cancellation. */
-    abort(): void {
-        if (this.aborted) {
+        if (typeof idleTimeout === "undefined" || this.#disposed) {
             return;
         }
 
-        this.aborted = true;
+        this.clearIdleTimeout();
 
-        if (typeof this.timeoutHandle !== "undefined") {
-            clearTimeout(this.timeoutHandle);
+        this.#idleTimer = setTimeout(() => {
+            this.#abort(new TimeoutError("idle", idleTimeout));
+        }, idleTimeout);
+    }
+
+    /** Stops the idle timer. */
+    clearIdleTimeout(): void {
+        if (typeof this.#idleTimer !== "undefined") {
+            clearTimeout(this.#idleTimer);
+
+            this.#idleTimer = undefined;
         }
+    }
 
-        if (typeof this.lifespanTimeoutHandle !== "undefined") {
-            clearTimeout(this.lifespanTimeoutHandle);
+    /** Stops all timers without aborting `signal`. The timers cannot be started again after this. */
+    dispose(): void {
+        this.#disposed = true;
+
+        this.clearIdleTimeout();
+
+        if (typeof this.#requestTimer !== "undefined") {
+            clearTimeout(this.#requestTimer);
+
+            this.#requestTimer = undefined;
         }
+    }
 
-        this.abortController.abort();
+    #abort(reason: TimeoutError): void {
+        this.dispose();
+
+        this.#controller.abort(reason);
     }
 }
