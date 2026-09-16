@@ -30,7 +30,7 @@ console.log(await response.text());
 - `requestTimeout`: the maximum time in milliseconds for the whole request, including reading the response body.
 - `idleTimeout`: the maximum time in milliseconds to wait for the next progress, such as sending a chunk of the request body, receiving the response headers, or receiving a chunk of the response body. Time spent by your own code between reads is not counted.
 
-Set a timeout to `null` or `undefined` to disable it. A timeout must be from `0` to `2147483647`, otherwise `timeoutFetch` rejects with a `RangeError`.
+Set a timeout to `null` or `undefined` to disable it. A timeout must be a number from `0` to `2147483647`, otherwise `timeoutFetch` rejects with a `TypeError` or a `RangeError`.
 
 ### Canceling
 
@@ -87,11 +87,18 @@ const response = await timeoutFetch("https://example.com/upload", {
 });
 ```
 
+`idleTimeout` only sees upload progress when `fetch` takes the next chunk of the body, so keep these in mind when uploading:
+
+- The operating system buffers the sent data, so `fetch` can take the next chunk much later than the previous chunk is actually sent. Big chunks make the gap even longer. Use a larger `idleTimeout` for uploads, or rely on `requestTimeout`.
+- A body which is not a stream, such as a string, a `Blob`, or a `FormData`, and the body of a `Request` have no upload progress. The whole upload and the wait for the response headers must finish within `idleTimeout`.
+- The time spent waiting for your own stream to produce the next chunk is counted.
+
 ## Migrating from 0.1.x
 
 - `timeoutFetch` returns a standard `Response` instead of `TimeoutResponse`. Use `response.body?.cancel()` instead of `response.cancelBody()`.
 - A timeout rejects with `TimeoutError` instead of an `AbortError`. Use `isTimeoutError` to check it.
 - `TimeoutAbort`, `createTimeoutReadableStream`, and `nodeReadableToWebReadableStream` are removed. Pass a Node.js `Readable` as the body directly, or use `Readable.toWeb()`.
+- A timeout which is not a number, `null`, or `undefined` rejects with a `TypeError` instead of being ignored.
 
 ## Usage for Browsers
 
