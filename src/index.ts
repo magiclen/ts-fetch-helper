@@ -17,6 +17,9 @@ export interface TimeoutOptions {
     /**
      * The maximum time in milliseconds to wait for the next progress, such as sending a chunk of
      * the request body, receiving the response headers, or receiving a chunk of the response body.
+     *
+     * Upload progress is only seen when `fetch` takes the next chunk of a stream body, so use a
+     * larger value for uploads.
      */
     idleTimeout?: number | null;
 }
@@ -35,8 +38,15 @@ export type TimeoutRequestInit = Omit<RequestInit, "body" | "duplex"> &
 const MAX_TIMEOUT = 2_147_483_647;
 
 const validateTimeout = (name: string, timeout: number | null | undefined): number | undefined => {
-    if (typeof timeout !== "number") {
+    if (timeout === null || typeof timeout === "undefined") {
         return undefined;
+    }
+
+    // JavaScript callers can pass any type.
+    if (typeof timeout !== "number") {
+        throw new TypeError(
+            `\`${name}\` must be a number, null, or undefined, but its type is ${typeof timeout}.`,
+        );
     }
 
     if (!(timeout >= 0 && timeout <= MAX_TIMEOUT)) {
@@ -60,6 +70,7 @@ const isAsyncIterable = (value: unknown): value is AsyncIterable<Uint8Array> =>
  *
  * @throws {TimeoutError} If `requestTimeout` or `idleTimeout` is exceeded. The body methods of the
  *   response can also throw it.
+ * @throws {TypeError} If a timeout is not a number, `null`, or `undefined`.
  * @throws {RangeError} If a timeout is not from 0 to 2147483647.
  */
 export const timeoutFetch = async (
@@ -87,9 +98,7 @@ export const timeoutFetch = async (
         return fetch(input, requestInit);
     }
 
-    const timeoutAbort = new TimeoutAbort(validRequestTimeout, validIdleTimeout);
-
-    const signals = [timeoutAbort.signal];
+    const signals: AbortSignal[] = [];
 
     if (typeof rest.signal === "object" && rest.signal !== null) {
         signals.push(rest.signal);
@@ -100,32 +109,23 @@ export const timeoutFetch = async (
         signals.push(input.signal);
     }
 
-    const signal = AbortSignal.any(signals);
+    const timeoutAbort = new TimeoutAbort(validRequestTimeout, validIdleTimeout, signals);
+    const { signal } = timeoutAbort;
 
-    if (signal.aborted) {
-        timeoutAbort.dispose();
-    } else {
-        signal.addEventListener(
-            "abort",
-            () => {
-                timeoutAbort.dispose();
-            },
-            { once: true },
-        );
-    }
-
-    if (isReadableStream(requestBody)) {
-        requestBody = createRequestBodyStream(requestBody, timeoutAbort);
-    }
-
-    requestInit.body = requestBody;
     requestInit.signal = signal;
-
-    timeoutAbort.resetIdleTimeout();
 
     let response: Response;
 
     try {
+        // `getReader` throws if the body is locked, so the timers have to be stopped in `catch`.
+        if (isReadableStream(requestBody)) {
+            requestBody = createRequestBodyStream(requestBody, timeoutAbort);
+        }
+
+        requestInit.body = requestBody;
+
+        timeoutAbort.resetIdleTimeout();
+
         response = await fetch(input, requestInit);
     } catch (error) {
         timeoutAbort.dispose();
@@ -141,8 +141,5 @@ export const timeoutFetch = async (
         return response;
     }
 
-    return new TimeoutResponse(
-        response,
-        createResponseBodyStream(response.body, timeoutAbort, signal),
-    );
+    return new TimeoutResponse(response, createResponseBodyStream(response.body, timeoutAbort));
 };

@@ -5,6 +5,9 @@ import type { TimeoutAbort } from "./timeout-abort.ts";
  *
  * The idle timer keeps running after the last chunk, so the time spent waiting for the response
  * headers is also covered.
+ *
+ * Only a running idle timer is restarted, so the upload never starts it while the consumer is busy
+ * with the response.
  */
 export const createRequestBodyStream = (
     source: ReadableStream<Uint8Array>,
@@ -17,7 +20,7 @@ export const createRequestBodyStream = (
             pull: async (controller): Promise<void> => {
                 const result = await reader.read();
 
-                timeoutAbort.resetIdleTimeout();
+                timeoutAbort.refreshIdleTimeout();
 
                 if (result.done) {
                     controller.close();
@@ -37,23 +40,30 @@ export const createRequestBodyStream = (
  * All timers are stopped when the body ends, fails, or is canceled.
  */
 export const createResponseBodyStream = (
-    source: ReadableStream<Uint8Array>,
+    source: ReadableStream<Uint8Array<ArrayBuffer>>,
     timeoutAbort: TimeoutAbort,
-    signal: AbortSignal,
-): ReadableStream<Uint8Array> => {
-    const reader = source.getReader();
+): ReadableStream<Uint8Array<ArrayBuffer>> => {
+    // The reader is created on the first read.
+    // An unread body stays unlocked, so the runtime can still cancel it when the response is garbage collected.
+    let reader: ReadableStreamDefaultReader<Uint8Array<ArrayBuffer>> | undefined;
 
-    return new ReadableStream<Uint8Array>(
+    return new ReadableStream(
         {
+            // A byte stream supports BYOB readers, like the body of a normal response.
+            type: "bytes",
             pull: async (controller): Promise<void> => {
+                reader ??= source.getReader();
+
                 timeoutAbort.resetIdleTimeout();
 
-                let result: ReadableStreamReadResult<Uint8Array>;
+                let result: ReadableStreamReadResult<Uint8Array<ArrayBuffer>>;
 
                 try {
                     result = await reader.read();
                 } catch (error) {
                     timeoutAbort.dispose();
+
+                    const { signal } = timeoutAbort;
 
                     // Prefer the abort reason, so a timeout is reported as a `TimeoutError` in every runtime.
                     throw signal.aborted ? (signal.reason as unknown) : error;
@@ -65,14 +75,15 @@ export const createResponseBodyStream = (
                     timeoutAbort.dispose();
 
                     controller.close();
-                } else {
+                } else if (result.value.byteLength > 0) {
+                    // A byte stream throws when an empty chunk is enqueued.
                     controller.enqueue(result.value);
                 }
             },
             cancel: async (reason): Promise<void> => {
                 timeoutAbort.dispose();
 
-                await reader.cancel(reason);
+                await (reader ?? source).cancel(reason);
             },
         },
         { highWaterMark: 0 },

@@ -85,6 +85,14 @@ before(async () => {
             case "/echo":
                 req.pipe(res);
                 break;
+            case "/headers-first":
+                // send the response headers before receiving the request body
+                res.flushHeaders();
+                req.resume();
+                req.on("end", () => {
+                    res.end("done");
+                });
+                break;
             default:
                 res.writeHead(404);
                 res.end();
@@ -143,6 +151,46 @@ describe("timeoutFetch", () => {
             assert.equal(204, response.status);
             assert.equal(null, response.body);
         }
+    });
+
+    it("Request", async () => {
+        {
+            const request = new Request(`${baseURL}/echo`, { method: "POST", body: "hello" });
+
+            const response = await timeoutFetch(request, { requestTimeout: 1000 });
+
+            assert.equal("hello", await response.text());
+        }
+
+        {
+            const controller = new AbortController();
+
+            const request = new Request(`${baseURL}/stall`, { signal: controller.signal });
+
+            const response = await timeoutFetch(request, { requestTimeout: 60000 });
+
+            const reader = getReader(response);
+
+            await reader.read();
+
+            controller.abort();
+
+            await assert.rejects(reader.read(), (error) => isAbortError(error));
+        }
+    });
+
+    it("BYOB reader", async () => {
+        const response = await timeoutFetch(`${baseURL}/text`, { requestTimeout: 1000 });
+
+        const reader = response.body?.getReader({ mode: "byob" });
+
+        assert.ok(reader);
+
+        const { value } = await reader.read(new Uint8Array(16));
+
+        assert.equal("hello", new TextDecoder().decode(value));
+
+        await reader.cancel();
     });
 });
 
@@ -204,20 +252,20 @@ describe("idleTimeout", () => {
     it("slow consumer", async () => {
         const response = await timeoutFetch(`${baseURL}/chunks`, { idleTimeout: 200 });
 
+        assert.ok(response.body);
+
         // wait until all chunks have arrived, so the time is spent by the consumer instead of the network
         await sleep(300);
 
-        const reader = getReader(response);
+        const chunks: Uint8Array[] = [];
 
-        for (;;) {
-            const { done } = await reader.read();
-
-            if (done) {
-                break;
-            }
+        for await (const chunk of response.body) {
+            chunks.push(chunk);
 
             await sleep(300);
         }
+
+        assert.equal("01234", Buffer.concat(chunks).toString());
     });
 });
 
@@ -280,5 +328,41 @@ describe("upload", () => {
         });
 
         assert.equal("hello world", await response.text());
+    });
+
+    it("slow consumer", async () => {
+        const encoder = new TextEncoder();
+
+        let count = 0;
+
+        // 3 chunks, one every 50 ms
+        const body = new ReadableStream<Uint8Array>(
+            {
+                pull: async (controller): Promise<void> => {
+                    await sleep(50);
+
+                    if (count < 3) {
+                        count += 1;
+
+                        controller.enqueue(encoder.encode("chunk"));
+                    } else {
+                        controller.close();
+                    }
+                },
+            },
+            { highWaterMark: 0 },
+        );
+
+        // the response headers arrive before the upload finishes
+        const response = await timeoutFetch(`${baseURL}/headers-first`, {
+            method: "POST",
+            body,
+            idleTimeout: 200,
+        });
+
+        // the upload finishes during this time, so the time is spent by the consumer instead of the network
+        await sleep(600);
+
+        assert.equal("done", await response.text());
     });
 });
