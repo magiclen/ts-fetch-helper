@@ -1,25 +1,28 @@
 /**
- * A class that manages timeouts and abort signals, allowing for both a lifespan timeout and a resettable timeout.
+ * A class that manages timeouts and abort signals, allowing for both a lifespan timeout and a
+ * resettable timeout.
  *
- * The class uses an `AbortController` to signal cancellation and provides methods to manage and clear timeouts.
+ * The class uses an `AbortController` to signal cancellation and provides methods to manage and
+ * clear timeouts.
  */
 export class TimeoutAbort {
     private readonly abortController = new AbortController();
 
-    private timeoutHandle: NodeJS.Timeout | undefined;
-    private lifespanTimeoutHandle: NodeJS.Timeout | undefined;
+    private timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+    private lifespanTimeoutHandle: ReturnType<typeof setTimeout> | undefined;
 
-    private _isAborted = false;
+    private aborted = false;
 
     /**
      * Constructs a `TimeoutAbort` instance with an optional lifespan timeout.
      *
-     * @param {number | null} [lifespan = undefined] The lifespan in milliseconds after which the instance will be automatically aborted.
+     * @param {number | null} [lifespan] The lifespan in milliseconds after which the instance will
+     *   be automatically aborted.
      */
     constructor(lifespan?: number | null) {
         if (typeof lifespan === "number") {
             this.lifespanTimeoutHandle = setTimeout(() => {
-                this._isAborted = true;
+                this.aborted = true;
 
                 if (typeof this.timeoutHandle !== "undefined") {
                     clearTimeout(this.timeoutHandle);
@@ -45,18 +48,18 @@ export class TimeoutAbort {
      * @returns {boolean} `true` if the instance is aborted, otherwise `false`.
      */
     get isAborted(): boolean {
-        return this._isAborted;
+        return this.aborted;
     }
 
     /**
      * Resets the timeout to a new value, aborting if necessary.
      *
      * @param {number} newTimeout The new timeout duration in milliseconds.
-     *
-     * @returns {boolean} `true` if the timeout was successfully reset, `false` if the instance is already aborted.
+     * @returns {boolean} `true` if the timeout was successfully reset, `false` if the instance is
+     *   already aborted.
      */
     resetTimeout(newTimeout: number): boolean {
-        if (this._isAborted) {
+        if (this.aborted) {
             return false;
         }
 
@@ -65,7 +68,7 @@ export class TimeoutAbort {
         }
 
         this.timeoutHandle = setTimeout(() => {
-            this._isAborted = true;
+            this.aborted = true;
             this.timeoutHandle = undefined;
 
             if (typeof this.lifespanTimeoutHandle !== "undefined") {
@@ -78,9 +81,7 @@ export class TimeoutAbort {
         return true;
     }
 
-    /**
-     * Clears the currently set timeout, if any.
-     */
+    /** Clears the currently set timeout, if any. */
     clearTimeout(): void {
         if (typeof this.timeoutHandle !== "undefined") {
             clearTimeout(this.timeoutHandle);
@@ -89,15 +90,13 @@ export class TimeoutAbort {
         }
     }
 
-    /**
-     * Aborts the instance immediately, clearing any active timeouts and signaling cancellation.
-     */
+    /** Aborts the instance immediately, clearing any active timeouts and signaling cancellation. */
     abort(): void {
-        if (this._isAborted) {
+        if (this.aborted) {
             return;
         }
 
-        this._isAborted = true;
+        this.aborted = true;
 
         if (typeof this.timeoutHandle !== "undefined") {
             clearTimeout(this.timeoutHandle);

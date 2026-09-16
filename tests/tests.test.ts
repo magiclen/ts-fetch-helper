@@ -1,153 +1,124 @@
+import assert from "node:assert/strict";
 import { buffer } from "node:stream/consumers";
+import { describe, it } from "node:test";
 
 import {
     TimeoutAbort,
     createTimeoutReadableStream,
     isAbortError,
     timeoutFetch,
-} from "../src/lib.js";
+} from "../src/index.ts";
 
-const sleep = (milliseconds: number): Promise<void> => new Promise((resolve) => {
-    setTimeout(resolve, milliseconds);
-});
+const sleep = (milliseconds: number): Promise<void> =>
+    new Promise((resolve) => {
+        setTimeout(resolve, milliseconds);
+    });
 
-const URL = "https://google.com";
+const TEST_URL = "https://google.com";
+
+const getBody = (response: {
+    body: ReadableStream<Uint8Array> | null;
+}): ReadableStream<Uint8Array> => {
+    if (response.body === null) {
+        throw new Error("the response has no body");
+    }
+
+    return response.body;
+};
 
 describe("with Fetch API", () => {
     it("TimeoutAbort should work", async () => {
-        await expect(fetch(URL)).resolves.toBeDefined();
+        await fetch(TEST_URL);
 
         {
             const timeoutAbort = new TimeoutAbort();
 
-            await expect(fetch(URL, { signal: timeoutAbort.signal })).resolves
-                .toBeDefined();
+            await fetch(TEST_URL, { signal: timeoutAbort.signal });
         }
 
         {
             const timeoutAbort = new TimeoutAbort(0);
 
-            await expect(fetch(URL, { signal: timeoutAbort.signal })).rejects
-                .toThrow(DOMException);
+            await assert.rejects(fetch(TEST_URL, { signal: timeoutAbort.signal }), DOMException);
         }
     });
 
     it("TimeoutReadableStream should work", async () => {
         {
-            const response = await fetch(URL);
-            // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-            await expect(buffer(response.body!)).resolves.toBeDefined();
+            const response = await fetch(TEST_URL);
+
+            await buffer(getBody(response));
         }
 
         {
             const timeoutAbort = new TimeoutAbort();
 
-            const response = await fetch(URL, { signal: timeoutAbort.signal });
-             
-            await expect(
-                buffer(
-                    createTimeoutReadableStream(
-                        // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-                        response.body!,
-                        timeoutAbort,
-                        undefined,
-                        true,
-                    ),
-                ),
-            ).resolves.toBeDefined();
+            const response = await fetch(TEST_URL, { signal: timeoutAbort.signal });
+
+            await buffer(
+                createTimeoutReadableStream(getBody(response), timeoutAbort, undefined, true),
+            );
         }
 
         {
             const timeoutAbort = new TimeoutAbort();
 
-            const response = await fetch(URL, { signal: timeoutAbort.signal });
-             
-            await expect(
-                buffer(
-                    createTimeoutReadableStream(
-                        // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-                        response.body!,
-                        timeoutAbort,
-                        1,
-                        true,
-                    ),
-                ),
-            ).rejects.toThrow(DOMException);
+            const response = await fetch(TEST_URL, { signal: timeoutAbort.signal });
+
+            await assert.rejects(
+                buffer(createTimeoutReadableStream(getBody(response), timeoutAbort, 1, true)),
+                DOMException,
+            );
         }
     });
 });
 
 describe("with Timeout Fetch API", () => {
     it("send", async () => {
-        await expect(timeoutFetch(URL)).resolves.toBeDefined();
+        await timeoutFetch(TEST_URL);
 
-        await expect(timeoutFetch(URL, { requestTimeout: 0 })).rejects.toThrow(
-            DOMException,
-        );
-        await expect(timeoutFetch(URL, { idleTimeout: 0 })).rejects.toThrow(
-            DOMException,
-        );
+        await assert.rejects(timeoutFetch(TEST_URL, { requestTimeout: 0 }), DOMException);
+        await assert.rejects(timeoutFetch(TEST_URL, { idleTimeout: 0 }), DOMException);
     });
 
-    it("receive", async () => {
+    it("receive", { timeout: 10000 }, async () => {
         {
-            const response = await timeoutFetch(URL);
+            const response = await timeoutFetch(TEST_URL);
 
             await sleep(3000);
 
-            // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-            await expect(buffer(response.body!)).resolves.toBeDefined();
+            await buffer(getBody(response));
         }
 
         {
-            const response = await timeoutFetch(URL, { requestTimeout: 3000 });
+            const response = await timeoutFetch(TEST_URL, { requestTimeout: 3000 });
 
             await sleep(3000);
 
-            // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-            await expect(buffer(response.body!)).rejects.toThrow(DOMException);
+            await assert.rejects(buffer(getBody(response)), DOMException);
         }
-    }, 10000);
+    });
 });
 
 describe("isAbortError", () => {
     it("send", async () => {
-        try {
-            await timeoutFetch(URL, { requestTimeout: 0 });
-        } catch (error) {
-            if (error instanceof Error) {
-                expect(isAbortError(error)).toBe(true);
-            }
-
-            return;
-        }
-
-        fail("should throw a `isAbortError`");
+        await assert.rejects(timeoutFetch(TEST_URL, { requestTimeout: 0 }), (error: Error) =>
+            isAbortError(error),
+        );
     });
 
-    it("receive", async () => {
-        const response = await timeoutFetch(URL, { requestTimeout: 3000 });
+    it("receive", { timeout: 7000 }, async () => {
+        const response = await timeoutFetch(TEST_URL, { requestTimeout: 3000 });
 
         await sleep(3000);
 
-        try {
-            // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-            await buffer(response.body!);
-        } catch (error) {
-            if (error instanceof Error) {
-                expect(isAbortError(error)).toBe(true);
-            }
-
-            return;
-        }
-
-        fail("should throw a `isAbortError`");
-    }, 7000);
+        await assert.rejects(buffer(getBody(response)), (error: Error) => isAbortError(error));
+    });
 });
 
 describe("cancelBody", () => {
     it("close", async () => {
-        const response = await timeoutFetch(URL, { requestTimeout: 100000 });
+        const response = await timeoutFetch(TEST_URL, { requestTimeout: 100000 });
 
         await response.cancelBody();
     });

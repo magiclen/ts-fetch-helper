@@ -1,96 +1,75 @@
-import { TimeoutAbort, createTimeoutReadableStream } from "./timeout/index.js";
+import { TimeoutAbort, createTimeoutReadableStream } from "./timeout/index.ts";
 
-export * from "./node.js";
+export * from "./node.ts";
 
-export * from "./timeout/index.js";
+export * from "./timeout/index.ts";
 
-/**
- * Interface defining options for managing timeouts in a fetch request.
- */
+/** Interface defining options for managing timeouts in a fetch request. */
 export interface TimeoutOptions {
-    /**
-     * Request timeout in milliseconds. This will set a maximum lifespan for the request.
-     */
+    /** Request timeout in milliseconds. This will set a maximum lifespan for the request. */
     requestTimeout?: number | null;
 
     /**
-     * Idle timeout in milliseconds. Resets each time data is received, aborting the request if no data is received within the specified duration.
+     * Idle timeout in milliseconds. Resets each time data is received, aborting the request if no
+     * data is received within the specified duration.
      */
     idleTimeout?: number | null;
 }
 
-/**
- * Class representing a response object with optional timeout management for its body stream.
- */
+/** Class representing a response object with optional timeout management for its body stream. */
 export class TimeoutResponse {
-    private _body?: ReadableStream<Uint8Array> | null;
+    private cachedBody?: ReadableStream<Uint8Array> | null;
 
-    /**
-     * You should not new a `TimeoutResponse` on your own.
-     */
+    /** You should not new a `TimeoutResponse` on your own. */
     constructor(
         private readonly response: Response,
         private timeoutAbort?: TimeoutAbort,
         private readonly createBody?: () => ReadableStream<Uint8Array>,
-    ) {
-    }
+    ) {}
 
-    /**
-     * Getter for response headers.
-     */
+    /** Getter for response headers. */
     get headers(): Headers {
         return this.response.headers;
     }
 
-    /**
-     * Getter for the `ok` status of the response.
-     */
+    /** Getter for the `ok` status of the response. */
     get ok(): boolean {
         return this.response.ok;
     }
 
-    /**
-     * Getter for whether the response was redirected.
-     */
+    /** Getter for whether the response was redirected. */
     get redirected(): boolean {
         return this.response.redirected;
     }
 
-    /**
-     * Getter for the response status code.
-     */
+    /** Getter for the response status code. */
     get status(): number {
         return this.response.status;
     }
 
-    /**
-     * Getter for the status text of the response.
-     */
+    /** Getter for the status text of the response. */
     get statusText(): string {
         return this.response.statusText;
     }
 
-    /**
-     * Getter for the response type.
-     */
+    /** Getter for the response type. */
     get type(): ResponseType {
         return this.response.type;
     }
 
-    /**
-     * Getter for the response URL.
-     */
+    /** Getter for the response URL. */
     get url(): string {
         return this.response.url;
     }
 
     /**
-     * If you want to cancel the body, use this function instead of `body.cancel()` or `body.getReader().cancel()`.
+     * If you want to cancel the body, use this function instead of `body.cancel()` or
+     * `body.getReader().cancel()`.
      */
     async cancelBody(): Promise<void> {
-        if (typeof this._body !== "undefined") {
-            if (this._body !== null) {
-                await this._body.cancel();
+        if (typeof this.cachedBody !== "undefined") {
+            if (this.cachedBody !== null) {
+                await this.cachedBody.cancel();
             }
         } else if (this.response.body) {
             await this.response.body.cancel();
@@ -102,23 +81,22 @@ export class TimeoutResponse {
     }
 
     /**
-     * Getter for the body stream of the response. If `createBody` is provided, it will be used to create a body stream with timeout management.
+     * Getter for the body stream of the response. If `createBody` is provided, it will be used to
+     * create a body stream with timeout management.
      */
     get body(): ReadableStream<Uint8Array> | null {
-        if (typeof this._body === "undefined") {
+        if (typeof this.cachedBody === "undefined") {
             if (typeof this.createBody !== "undefined") {
-                this._body = this.createBody();
+                this.cachedBody = this.createBody();
             } else {
-                this._body = this.response.body;
+                this.cachedBody = this.response.body;
             }
         }
 
-        return this._body;
+        return this.cachedBody;
     }
 
-    /**
-     * Getter for whether the body has already been used.
-     */
+    /** Getter for whether the body has already been used. */
     get bodyUsed(): boolean {
         return this.response.bodyUsed;
     }
@@ -154,32 +132,28 @@ export class TimeoutResponse {
     /**
      * Reads and parses the body content as JSON.
      *
-     * @template T The expected JSON type.
-     * @returns {Promise<T>} The parsed JSON object.
+     * @returns {Promise<unknown>} The parsed JSON value.
      */
-    async json<T>(): Promise<T> {
+    async json(): Promise<unknown> {
         const text = await this.text();
 
-        return JSON.parse(text) as T;
+        const value: unknown = JSON.parse(text);
+
+        return value;
     }
 }
 
-/**
- * Options for the fetch request, including request timeout and idle timeout.
- */
-export type TimeoutRequestInit =
-    & Omit<RequestInit, "signal" | "duplex">
-    & TimeoutOptions
-    & { duplex?: "half" };
+/** Options for the fetch request, including request timeout and idle timeout. */
+export type TimeoutRequestInit = Omit<RequestInit, "signal" | "duplex"> &
+    TimeoutOptions & { duplex?: "half" };
 
 /**
  * A utility function to perform a fetch request with optional request and idle timeouts.
  *
  * @param {string | URL} input The URL or request input for the fetch.
- * @param {TimeoutRequestInit} [init] Options for the fetch request, including request timeout and idle timeout.
- *
+ * @param {TimeoutRequestInit} [init] Options for the fetch request, including request timeout and
+ *   idle timeout.
  * @returns {Promise<TimeoutResponse>} A `TimeoutResponse` instance wrapping the fetch response.
- *
  * @throws {AbortError} If the request is aborted due to a timeout.
  */
 export const timeoutFetch = async (
@@ -187,9 +161,8 @@ export const timeoutFetch = async (
     init?: TimeoutRequestInit,
 ): Promise<TimeoutResponse> => {
     if (
-        typeof init === "undefined"
-        || (typeof init.idleTimeout === "undefined"
-            && typeof init.requestTimeout === "undefined")
+        typeof init === "undefined" ||
+        (typeof init.idleTimeout === "undefined" && typeof init.requestTimeout === "undefined")
     ) {
         const response = await fetch(input, init);
 
@@ -233,12 +206,8 @@ export const timeoutFetch = async (
     if (response.body !== null) {
         const body = response.body;
 
-        createBody = (): ReadableStream<Uint8Array> => createTimeoutReadableStream(
-            body,
-            timeoutAbort,
-            init.idleTimeout,
-            true,
-        );
+        createBody = (): ReadableStream<Uint8Array> =>
+            createTimeoutReadableStream(body, timeoutAbort, init.idleTimeout, true);
     } else {
         timeoutAbort.abort();
     }
@@ -250,7 +219,6 @@ export const timeoutFetch = async (
  * Utility function to check if an error is of type `AbortError`.
  *
  * @param {Error} error The error to check.
- *
  * @returns {boolean} `true` if the error is an `AbortError`, otherwise `false`.
  */
 export const isAbortError = (error: Error): boolean => error.name === "AbortError";

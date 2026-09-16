@@ -1,2 +1,2 @@
-export * from "./timeout-abort.js";
-export * from "./timeout-readable-stream.js";
+export * from "./timeout-abort.ts";
+export * from "./timeout-readable-stream.ts";
