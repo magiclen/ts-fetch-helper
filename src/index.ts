@@ -9,7 +9,12 @@ import { TimeoutResponse } from "./timeout/timeout-response.ts";
 export { TimeoutError, isAbortError, isTimeoutError } from "./timeout/timeout-error.ts";
 export type { TimeoutErrorKind } from "./timeout/timeout-error.ts";
 
-/** Timeout options for `timeoutFetch`. Use `null` or `undefined` to disable a timeout. */
+/**
+ * Timeout options for `timeoutFetch`.
+ *
+ * Use `null` or `undefined` to disable a timeout. `responseTimeout` is the exception, because
+ * `undefined` lets `idleTimeout` cover its wait.
+ */
 export interface TimeoutOptions {
     /** The maximum time in milliseconds for the whole request, including reading the response body. */
     requestTimeout?: number | null;
@@ -19,9 +24,20 @@ export interface TimeoutOptions {
      * the request body, receiving the response headers, or receiving a chunk of the response body.
      *
      * Upload progress is only seen when `fetch` takes the next chunk of a stream body, so use a
-     * larger value for uploads.
+     * larger value for uploads. It does not cover the wait for the response headers if
+     * `responseTimeout` is a number or `null`.
      */
     idleTimeout?: number | null;
+
+    /**
+     * The maximum time in milliseconds to wait for the response headers after the request is sent.
+     *
+     * For a stream body, it starts when `fetch` takes the last chunk. For other bodies, it starts
+     * with the request, so it also covers the upload. The idle timer does not run during this wait.
+     * Leave it `undefined` to let `idleTimeout` cover this wait, or set it to `null` to wait
+     * without a limit.
+     */
+    responseTimeout?: number | null;
 }
 
 /** Options for `timeoutFetch`. */
@@ -63,13 +79,13 @@ const isAsyncIterable = (value: unknown): value is AsyncIterable<Uint8Array> =>
     typeof value === "object" && value !== null && Symbol.asyncIterator in value;
 
 /**
- * Performs a `fetch` request with optional request and idle timeouts.
+ * Performs a `fetch` request with optional request, idle, and response timeouts.
  *
  * The returned `Response` can be used as usual. If the body is not going to be read, call
  * `response.body?.cancel()` to release the connection and the timers.
  *
- * @throws {TimeoutError} If `requestTimeout` or `idleTimeout` is exceeded. The body methods of the
- *   response can also throw it.
+ * @throws {TimeoutError} If `requestTimeout`, `idleTimeout`, or `responseTimeout` is exceeded. The
+ *   body methods of the response can also throw it.
  * @throws {TypeError} If a timeout is not a number, `null`, or `undefined`.
  * @throws {RangeError} If a timeout is not from 0 to 2147483647.
  */
@@ -77,10 +93,13 @@ export const timeoutFetch = async (
     input: RequestInfo | URL,
     init: TimeoutRequestInit = {},
 ): Promise<Response> => {
-    const { requestTimeout, idleTimeout, body, duplex, ...rest } = init;
+    const { requestTimeout, idleTimeout, responseTimeout, body, duplex, ...rest } = init;
 
     const validRequestTimeout = validateTimeout("requestTimeout", requestTimeout);
     const validIdleTimeout = validateTimeout("idleTimeout", idleTimeout);
+    // `null` must stay different from `undefined` here, because `undefined` lets the idle timer cover the wait.
+    const validResponseTimeout =
+        responseTimeout === null ? null : validateTimeout("responseTimeout", responseTimeout);
 
     let requestBody: BodyInit | null | undefined =
         isReadableStream(body) || !isAsyncIterable(body)
@@ -92,7 +111,11 @@ export const timeoutFetch = async (
         duplex: duplex ?? (isReadableStream(requestBody) ? "half" : undefined),
     };
 
-    if (typeof validRequestTimeout === "undefined" && typeof validIdleTimeout === "undefined") {
+    if (
+        typeof validRequestTimeout === "undefined" &&
+        typeof validIdleTimeout === "undefined" &&
+        typeof validResponseTimeout !== "number"
+    ) {
         requestInit.body = requestBody;
 
         return fetch(input, requestInit);
@@ -109,7 +132,12 @@ export const timeoutFetch = async (
         signals.push(input.signal);
     }
 
-    const timeoutAbort = new TimeoutAbort(validRequestTimeout, validIdleTimeout, signals);
+    const timeoutAbort = new TimeoutAbort(
+        validRequestTimeout,
+        validIdleTimeout,
+        validResponseTimeout,
+        signals,
+    );
     const { signal } = timeoutAbort;
 
     requestInit.signal = signal;
@@ -120,11 +148,15 @@ export const timeoutFetch = async (
         // `getReader` throws if the body is locked, so the timers have to be stopped in `catch`.
         if (isReadableStream(requestBody)) {
             requestBody = createRequestBodyStream(requestBody, timeoutAbort);
+
+            // The idle timer covers the time until `fetch` takes the first chunk.
+            timeoutAbort.resetIdleTimeout();
+        } else {
+            // Other bodies have no upload progress, so the wait for the response headers starts with the request.
+            timeoutAbort.waitForResponse();
         }
 
         requestInit.body = requestBody;
-
-        timeoutAbort.resetIdleTimeout();
 
         response = await fetch(input, requestInit);
     } catch (error) {
@@ -133,7 +165,7 @@ export const timeoutFetch = async (
         throw signal.aborted ? (signal.reason as unknown) : error;
     }
 
-    timeoutAbort.clearIdleTimeout();
+    timeoutAbort.endResponseWait();
 
     if (response.body === null) {
         timeoutAbort.dispose();

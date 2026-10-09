@@ -93,6 +93,22 @@ before(async () => {
                     res.end("done");
                 });
                 break;
+            case "/delay-after-body": {
+                // echo the request body 300 ms after receiving all of it
+                const chunks: Buffer[] = [];
+
+                req.on("data", (chunk: Buffer) => {
+                    chunks.push(chunk);
+                });
+                req.on("end", () => {
+                    timers.push(
+                        setTimeout(() => {
+                            res.end(Buffer.concat(chunks));
+                        }, 300),
+                    );
+                });
+                break;
+            }
             default:
                 res.writeHead(404);
                 res.end();
@@ -266,6 +282,85 @@ describe("idleTimeout", () => {
         }
 
         assert.equal("01234", Buffer.concat(chunks).toString());
+    });
+});
+
+describe("responseTimeout", () => {
+    it("send", async () => {
+        await timeoutFetch(`${baseURL}/text`, { responseTimeout: 1000 });
+
+        await assert.rejects(
+            timeoutFetch(`${baseURL}/delay-headers`, { idleTimeout: 2000, responseTimeout: 100 }),
+            (error) => isTimeoutError(error) && error.kind === "response",
+        );
+    });
+
+    it("upload", async () => {
+        // the server answers after the idle timeout, which only covers sending the body
+        const response = await timeoutFetch(`${baseURL}/delay-after-body`, {
+            method: "POST",
+            body: Readable.from([Buffer.from("hello "), Buffer.from("world")]),
+            idleTimeout: 100,
+            responseTimeout: 1000,
+        });
+
+        assert.equal("hello world", await response.text());
+
+        // without `responseTimeout`, the idle timer also covers the wait for the response headers
+        await assert.rejects(
+            timeoutFetch(`${baseURL}/delay-after-body`, {
+                method: "POST",
+                body: Readable.from([Buffer.from("hello")]),
+                idleTimeout: 100,
+            }),
+            (error) => isTimeoutError(error) && error.kind === "idle",
+        );
+    });
+
+    it("response headers before the end of the upload", async () => {
+        const encoder = new TextEncoder();
+
+        let count = 0;
+
+        // 3 chunks, one every 50 ms
+        const body = new ReadableStream<Uint8Array>(
+            {
+                pull: async (controller): Promise<void> => {
+                    await sleep(50);
+
+                    if (count < 3) {
+                        count += 1;
+
+                        controller.enqueue(encoder.encode("chunk"));
+                    } else {
+                        controller.close();
+                    }
+                },
+            },
+            { highWaterMark: 0 },
+        );
+
+        const response = await timeoutFetch(`${baseURL}/headers-first`, {
+            method: "POST",
+            body,
+            idleTimeout: 200,
+            responseTimeout: 100,
+        });
+
+        // the upload ends during this time, which must not start the response timer again
+        await sleep(600);
+
+        assert.equal("done", await response.text());
+    });
+
+    it("null", async () => {
+        // `null` waits for the response headers without a limit, even if `idleTimeout` is set
+        const response = await timeoutFetch(`${baseURL}/delay-headers`, {
+            idleTimeout: 100,
+            responseTimeout: null,
+        });
+
+        assert.equal("late", await response.text());
     });
 });
 

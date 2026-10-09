@@ -3,8 +3,7 @@ import type { TimeoutAbort } from "./timeout-abort.ts";
 /**
  * Wraps a request body so that the idle timer is restarted each time `fetch` takes a chunk.
  *
- * The idle timer keeps running after the last chunk, so the time spent waiting for the response
- * headers is also covered.
+ * The wait for the response headers starts when `fetch` takes the last chunk.
  *
  * Only a running idle timer is restarted, so the upload never starts it while the consumer is busy
  * with the response.
@@ -20,11 +19,13 @@ export const createRequestBodyStream = (
             pull: async (controller): Promise<void> => {
                 const result = await reader.read();
 
-                timeoutAbort.refreshIdleTimeout();
-
                 if (result.done) {
+                    timeoutAbort.waitForResponse();
+
                     controller.close();
                 } else {
+                    timeoutAbort.refreshIdleTimeout();
+
                     controller.enqueue(result.value);
                 }
             },

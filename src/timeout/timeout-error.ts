@@ -1,7 +1,17 @@
 /** The kind of timeout that was exceeded. */
-export type TimeoutErrorKind = "request" | "idle";
+export type TimeoutErrorKind = "request" | "idle" | "response";
 
-/** The error used when a request is aborted because `requestTimeout` or `idleTimeout` is exceeded. */
+// Each message ends with the timeout, such as "within 1000 ms.".
+const MESSAGE_PREFIXES: Readonly<Record<TimeoutErrorKind, string>> = {
+    request: "The request did not finish within",
+    idle: "No data was received within",
+    response: "No response was received within",
+};
+
+/**
+ * The error used when a request is aborted because `requestTimeout`, `idleTimeout`, or
+ * `responseTimeout` is exceeded.
+ */
 export class TimeoutError extends Error {
     override readonly name = "TimeoutError";
 
@@ -12,11 +22,7 @@ export class TimeoutError extends Error {
     readonly timeout: number;
 
     constructor(kind: TimeoutErrorKind, timeout: number) {
-        super(
-            kind === "request"
-                ? `The request did not finish within ${timeout} ms.`
-                : `No data was received within ${timeout} ms.`,
-        );
+        super(`${MESSAGE_PREFIXES[kind]} ${timeout} ms.`);
 
         this.kind = kind;
         this.timeout = timeout;
@@ -24,8 +30,8 @@ export class TimeoutError extends Error {
 }
 
 /**
- * Checks whether an error is a `TimeoutError` thrown because `requestTimeout` or `idleTimeout` is
- * exceeded.
+ * Checks whether an error is a `TimeoutError` thrown because `requestTimeout`, `idleTimeout`, or
+ * `responseTimeout` is exceeded.
  */
 export const isTimeoutError = (error: unknown): error is TimeoutError =>
     error instanceof TimeoutError;

@@ -13,17 +13,21 @@ const unrefTimer = (timer: Timer): Timer => {
 };
 
 /**
- * Manages the request timer and the idle timer of a request, and aborts `signal` with a
- * `TimeoutError` when one of them fires.
+ * Manages the request timer, the idle timer, and the response timer of a request, and aborts
+ * `signal` with a `TimeoutError` when one of them fires.
  */
 export class TimeoutAbort {
     readonly #controller = new AbortController();
     readonly #signal: AbortSignal;
     readonly #idleTimeout: number | undefined;
+    // `undefined` lets the idle timer cover the wait for the response headers, and `null` waits without a limit.
+    readonly #responseTimeout: number | null | undefined;
 
     #requestTimer: Timer | undefined;
     #idleTimer: Timer | undefined;
+    #responseTimer: Timer | undefined;
     #disposed = false;
+    #responded = false;
 
     readonly #onAbort = (): void => {
         this.dispose();
@@ -33,9 +37,11 @@ export class TimeoutAbort {
     constructor(
         requestTimeout: number | undefined,
         idleTimeout: number | undefined,
+        responseTimeout: number | null | undefined,
         signals: AbortSignal[],
     ) {
         this.#idleTimeout = idleTimeout;
+        this.#responseTimeout = responseTimeout;
 
         if (signals.length === 0) {
             this.#signal = this.#controller.signal;
@@ -103,6 +109,45 @@ export class TimeoutAbort {
         }
     }
 
+    /**
+     * Starts the wait for the response headers after the request is sent.
+     *
+     * The response timer is used if `responseTimeout` is a number, the idle timer is used if it is
+     * `undefined`, and neither is used if it is `null`. It does nothing after the response headers
+     * are received or after this instance is disposed.
+     */
+    waitForResponse(): void {
+        if (this.#responded || this.#disposed) {
+            return;
+        }
+
+        const responseTimeout = this.#responseTimeout;
+
+        if (typeof responseTimeout === "undefined") {
+            this.resetIdleTimeout();
+
+            return;
+        }
+
+        this.clearIdleTimeout();
+
+        if (responseTimeout !== null && typeof this.#responseTimer === "undefined") {
+            this.#responseTimer = unrefTimer(
+                setTimeout(() => {
+                    this.#abort(new TimeoutError("response", responseTimeout));
+                }, responseTimeout),
+            );
+        }
+    }
+
+    /** Ends the wait for the response headers because they are received. */
+    endResponseWait(): void {
+        this.#responded = true;
+
+        this.clearIdleTimeout();
+        this.#clearResponseTimeout();
+    }
+
     /** Stops all timers without aborting `signal`. The timers cannot be started again after this. */
     dispose(): void {
         this.#disposed = true;
@@ -110,11 +155,20 @@ export class TimeoutAbort {
         this.#signal.removeEventListener("abort", this.#onAbort);
 
         this.clearIdleTimeout();
+        this.#clearResponseTimeout();
 
         if (typeof this.#requestTimer !== "undefined") {
             clearTimeout(this.#requestTimer);
 
             this.#requestTimer = undefined;
+        }
+    }
+
+    #clearResponseTimeout(): void {
+        if (typeof this.#responseTimer !== "undefined") {
+            clearTimeout(this.#responseTimer);
+
+            this.#responseTimer = undefined;
         }
     }
 
