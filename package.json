@@ -1,6 +1,6 @@
 {
     "name": "fetch-helper-x",
-    "version": "0.2.1",
+    "version": "0.3.0",
     "description": "This package provides some useful utilities and functions for using the Fetch API.",
     "keywords": [
         "fetch",
