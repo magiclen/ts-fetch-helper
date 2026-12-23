@@ -552,11 +552,10 @@ describe("upload", () => {
             // the response ends before the endless upload, so the signal can still cancel the upload
             const controller = new AbortController();
 
-            const body = new Readable({
-                read: (): void => {
-                    body.push(Buffer.alloc(65536));
-                },
-            });
+            // this source is stuck, because Node.js 26 cancels a source which produces a chunk after the connection closes
+            const body = new Readable({ read: (): void => undefined });
+
+            body.push("first");
 
             const response = await timeoutFetch(`${baseURL}/text`, {
                 method: "POST",
