@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import type { Server } from "node:http";
 import { createServer } from "node:http";
+import type { Server as TCPServer } from "node:net";
+import { createServer as createTCPServer } from "node:net";
 import { Readable } from "node:stream";
 import { after, before, describe, it } from "node:test";
 
@@ -17,6 +19,16 @@ const getReader = (response: Response): ReadableStreamDefaultReader<Uint8Array> 
     }
 
     return response.body.getReader();
+};
+
+const getBaseURL = (listeningServer: TCPServer): string => {
+    const address = listeningServer.address();
+
+    if (typeof address !== "object" || address === null) {
+        throw new Error("the server is not listening on a TCP port");
+    }
+
+    return `http://127.0.0.1:${address.port}`;
 };
 
 let server: Server;
@@ -93,6 +105,9 @@ before(async () => {
                     res.end("done");
                 });
                 break;
+            case "/destroy":
+                req.socket.destroy();
+                break;
             case "/delay-after-body": {
                 // echo the request body 300 ms after receiving all of it
                 const chunks: Buffer[] = [];
@@ -119,13 +134,7 @@ before(async () => {
         server.listen(0, "127.0.0.1", resolve);
     });
 
-    const address = server.address();
-
-    if (typeof address !== "object" || address === null) {
-        throw new Error("the server is not listening on a TCP port");
-    }
-
-    baseURL = `http://127.0.0.1:${address.port}`;
+    baseURL = getBaseURL(server);
 });
 
 after(() => {
@@ -154,9 +163,12 @@ describe("timeoutFetch", () => {
             assert.equal(true, response.redirected);
             assert.equal(`${baseURL}/text`, response.url);
 
+            response.headers.set("x-test", "1");
+
             const cloned = response.clone();
 
             assert.equal(`${baseURL}/text`, cloned.url);
+            assert.equal("1", cloned.headers.get("x-test"));
             assert.equal("hello", await cloned.text());
             assert.equal("hello", await response.text());
         }
@@ -166,6 +178,28 @@ describe("timeoutFetch", () => {
 
             assert.equal(204, response.status);
             assert.equal(null, response.body);
+        }
+    });
+
+    it("non-ASCII statusText", async () => {
+        // `node:http` cannot send a non-ASCII reason phrase
+        const tcpServer = createTCPServer((socket) => {
+            socket.once("data", () => {
+                socket.end("HTTP/1.1 200 成功\r\nContent-Length: 5\r\n\r\nhello");
+            });
+        });
+
+        await new Promise<void>((resolve) => {
+            tcpServer.listen(0, "127.0.0.1", resolve);
+        });
+
+        try {
+            const response = await timeoutFetch(getBaseURL(tcpServer), { requestTimeout: 1000 });
+
+            assert.equal("成功", response.statusText);
+            assert.equal("hello", await response.text());
+        } finally {
+            tcpServer.close();
         }
     });
 
@@ -193,6 +227,15 @@ describe("timeoutFetch", () => {
 
             await assert.rejects(reader.read(), (error) => isAbortError(error));
         }
+
+        {
+            // `init.signal` replaces the signal of the `Request`
+            const request = new Request(`${baseURL}/text`, { signal: AbortSignal.abort() });
+
+            const response = await timeoutFetch(request, { requestTimeout: 1000, signal: null });
+
+            assert.equal("hello", await response.text());
+        }
     });
 
     it("BYOB reader", async () => {
@@ -206,7 +249,9 @@ describe("timeoutFetch", () => {
 
         assert.equal("hello", new TextDecoder().decode(value));
 
-        await reader.cancel();
+        const { done } = await reader.read(new Uint8Array(16));
+
+        assert.equal(true, done);
     });
 });
 
@@ -395,6 +440,15 @@ describe("cancel", () => {
 });
 
 describe("upload", () => {
+    it("without timeouts", async () => {
+        const response = await timeoutFetch(`${baseURL}/echo`, {
+            method: "POST",
+            body: Readable.from([Buffer.from("hello "), Buffer.from("world")]),
+        });
+
+        assert.equal("hello world", await response.text());
+    });
+
     it("ReadableStream", async () => {
         const encoder = new TextEncoder();
 
@@ -423,6 +477,135 @@ describe("upload", () => {
         });
 
         assert.equal("hello world", await response.text());
+    });
+
+    it("async generator", async () => {
+        const encoder = new TextEncoder();
+
+        const body = (async function* (): AsyncGenerator<Uint8Array> {
+            yield encoder.encode("hello ");
+
+            await sleep(50);
+
+            yield encoder.encode("world");
+        })();
+
+        const response = await timeoutFetch(`${baseURL}/echo`, {
+            method: "POST",
+            body,
+            idleTimeout: 1000,
+        });
+
+        assert.equal("hello world", await response.text());
+    });
+
+    it("used body", async () => {
+        const body = Readable.from([Buffer.from("hello")]);
+
+        const init = { method: "POST", body, idleTimeout: 1000 };
+
+        const response = await timeoutFetch(`${baseURL}/echo`, init);
+
+        assert.equal("hello", await response.text());
+
+        await assert.rejects(timeoutFetch(`${baseURL}/echo`, init), TypeError);
+    });
+
+    it("cancel the source", async () => {
+        {
+            // send one chunk and never end the body
+            const body = new Readable({ read: (): void => undefined });
+
+            body.push("first");
+
+            await assert.rejects(
+                timeoutFetch(`${baseURL}/delay-after-body`, {
+                    method: "POST",
+                    body,
+                    idleTimeout: 100,
+                }),
+                (error) => isTimeoutError(error) && error.kind === "idle",
+            );
+
+            assert.equal(true, body.destroyed);
+        }
+
+        {
+            // the connection fails during the upload
+            const body = new Readable({ read: (): void => undefined });
+
+            body.push("first");
+
+            await assert.rejects(
+                timeoutFetch(`${baseURL}/destroy`, {
+                    method: "POST",
+                    body,
+                    requestTimeout: 60000,
+                }),
+                TypeError,
+            );
+
+            assert.equal(true, body.destroyed);
+        }
+
+        {
+            // the response ends before the endless upload, so the signal can still cancel the upload
+            const controller = new AbortController();
+
+            const body = new Readable({
+                read: (): void => {
+                    body.push(Buffer.alloc(65536));
+                },
+            });
+
+            const response = await timeoutFetch(`${baseURL}/text`, {
+                method: "POST",
+                body,
+                requestTimeout: 60000,
+                signal: controller.signal,
+            });
+
+            assert.equal("hello", await response.text());
+
+            await sleep(100);
+
+            assert.equal(false, body.destroyed);
+
+            controller.abort();
+
+            await sleep(100);
+
+            assert.equal(true, body.destroyed);
+        }
+
+        {
+            const controller = new AbortController();
+
+            let canceled = false;
+
+            const body = new ReadableStream<Uint8Array>({
+                start: (streamController): void => {
+                    streamController.enqueue(new TextEncoder().encode("first"));
+                },
+                cancel: (): void => {
+                    canceled = true;
+                },
+            });
+
+            // the response headers arrive before the upload finishes
+            const response = await timeoutFetch(`${baseURL}/headers-first`, {
+                method: "POST",
+                body,
+                requestTimeout: 60000,
+                signal: controller.signal,
+            });
+
+            controller.abort();
+
+            await assert.rejects(response.text(), (error) => isAbortError(error));
+
+            assert.equal(true, canceled);
+        }
     });
 
     it("slow consumer", async () => {

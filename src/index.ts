@@ -1,8 +1,11 @@
+import { keepAliveWith } from "./timeout/keep-alive.ts";
 import { TimeoutAbort } from "./timeout/timeout-abort.ts";
 import {
+    convertsStreamToText,
     createRequestBodyStream,
     createResponseBodyStream,
     createStreamFromAsyncIterable,
+    hasBody,
 } from "./timeout/timeout-readable-stream.ts";
 import { TimeoutResponse } from "./timeout/timeout-response.ts";
 
@@ -17,7 +20,7 @@ export type { TimeoutErrorKind } from "./timeout/timeout-error.ts";
  */
 export interface TimeoutOptions {
     /** The maximum time in milliseconds for the whole request, including reading the response body. */
-    requestTimeout?: number | null;
+    requestTimeout?: number | null | undefined;
 
     /**
      * The maximum time in milliseconds to wait for the next progress, such as sending a chunk of
@@ -27,24 +30,27 @@ export interface TimeoutOptions {
      * larger value for uploads. It does not cover the wait for the response headers if
      * `responseTimeout` is a number or `null`.
      */
-    idleTimeout?: number | null;
+    idleTimeout?: number | null | undefined;
 
     /**
      * The maximum time in milliseconds to wait for the response headers after the request is sent.
      *
      * For a stream body, it starts when `fetch` takes the last chunk. For other bodies, it starts
      * with the request, so it also covers the upload. The idle timer does not run during this wait.
+     * This timeout does not limit the upload of a stream body, so also set `idleTimeout` or
+     * `requestTimeout`.
+     *
      * Leave it `undefined` to let `idleTimeout` cover this wait, or set it to `null` to wait
      * without a limit.
      */
-    responseTimeout?: number | null;
+    responseTimeout?: number | null | undefined;
 }
 
 /** Options for `timeoutFetch`. */
 export type TimeoutRequestInit = Omit<RequestInit, "body" | "duplex"> &
     TimeoutOptions & {
         /** The request body. An `AsyncIterable` such as a Node.js `Readable` is also accepted. */
-        body?: BodyInit | AsyncIterable<Uint8Array> | null;
+        body?: RequestInit["body"] | AsyncIterable<Uint8Array>;
 
         /** It must be `"half"` when the body is a stream. It is set automatically if omitted. */
         duplex?: "half";
@@ -86,11 +92,12 @@ const isAsyncIterable = (value: unknown): value is AsyncIterable<Uint8Array> =>
  *
  * @throws {TimeoutError} If `requestTimeout`, `idleTimeout`, or `responseTimeout` is exceeded. The
  *   body methods of the response can also throw it.
- * @throws {TypeError} If a timeout is not a number, `null`, or `undefined`.
+ * @throws {TypeError} If a timeout is not a number, `null`, or `undefined`, if the body is already
+ *   read, or if the runtime cannot send a stream body.
  * @throws {RangeError} If a timeout is not from 0 to 2147483647.
  */
 export const timeoutFetch = async (
-    input: RequestInfo | URL,
+    input: string | URL | Request,
     init: TimeoutRequestInit = {},
 ): Promise<Response> => {
     const { requestTimeout, idleTimeout, responseTimeout, body, duplex, ...rest } = init;
@@ -101,10 +108,16 @@ export const timeoutFetch = async (
     const validResponseTimeout =
         responseTimeout === null ? null : validateTimeout("responseTimeout", responseTimeout);
 
-    let requestBody: BodyInit | null | undefined =
+    let requestBody: RequestInit["body"] =
         isReadableStream(body) || !isAsyncIterable(body)
             ? body
             : createStreamFromAsyncIterable(body);
+
+    if (isReadableStream(requestBody) && convertsStreamToText()) {
+        throw new TypeError(
+            "This runtime cannot send a stream as the request body. Use a `Blob` or a `File` instead.",
+        );
+    }
 
     const requestInit: RequestInit & { duplex?: "half" } = {
         ...rest,
@@ -121,31 +134,29 @@ export const timeoutFetch = async (
         return fetch(input, requestInit);
     }
 
-    const signals: AbortSignal[] = [];
-
-    if (typeof rest.signal === "object" && rest.signal !== null) {
-        signals.push(rest.signal);
-    }
-
-    // `init.signal` replaces the signal of a `Request`, so it has to be combined as well
-    if (input instanceof Request) {
-        signals.push(input.signal);
-    }
+    // Like `fetch`, `init.signal` replaces the signal of a `Request`, even if it is `null`.
+    const callerSignal =
+        typeof rest.signal === "undefined" && input instanceof Request ? input.signal : rest.signal;
 
     const timeoutAbort = new TimeoutAbort(
         validRequestTimeout,
         validIdleTimeout,
         validResponseTimeout,
-        signals,
+        callerSignal ?? undefined,
     );
     const { signal } = timeoutAbort;
+
+    // In Node.js, the signal of a `Request` stops working when the `Request` is garbage collected.
+    if (input instanceof Request) {
+        keepAliveWith(timeoutAbort, input);
+    }
 
     requestInit.signal = signal;
 
     let response: Response;
 
     try {
-        // `getReader` throws if the body is locked, so the timers have to be stopped in `catch`.
+        // This throws if the body is locked or already read, so the timers have to be stopped in `catch`.
         if (isReadableStream(requestBody)) {
             requestBody = createRequestBodyStream(requestBody, timeoutAbort);
 
@@ -160,18 +171,20 @@ export const timeoutFetch = async (
 
         response = await fetch(input, requestInit);
     } catch (error) {
-        timeoutAbort.dispose();
+        const reason: unknown = signal.aborted ? signal.reason : error;
 
-        throw signal.aborted ? (signal.reason as unknown) : error;
+        timeoutAbort.cancel(reason);
+
+        throw reason;
     }
 
     timeoutAbort.endResponseWait();
 
-    if (response.body === null) {
-        timeoutAbort.dispose();
+    if (!hasBody(response)) {
+        timeoutAbort.endResponse();
 
         return response;
     }
 
-    return new TimeoutResponse(response, createResponseBodyStream(response.body, timeoutAbort));
+    return new TimeoutResponse(response, createResponseBodyStream(response, timeoutAbort));
 };

@@ -4,7 +4,7 @@ export type TimeoutErrorKind = "request" | "idle" | "response";
 // Each message ends with the timeout, such as "within 1000 ms.".
 const MESSAGE_PREFIXES: Readonly<Record<TimeoutErrorKind, string>> = {
     request: "The request did not finish within",
-    idle: "No data was received within",
+    idle: "No data was transferred within",
     response: "No response was received within",
 };
 
@@ -40,5 +40,5 @@ export const isTimeoutError = (error: unknown): error is TimeoutError =>
  * Checks whether an error is an `AbortError`, which is thrown when a request is aborted by an
  * `AbortSignal` without a custom reason.
  */
-export const isAbortError = (error: unknown): error is Error =>
+export const isAbortError = (error: unknown): error is Error & { name: "AbortError" } =>
     error instanceof Error && error.name === "AbortError";

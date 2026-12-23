@@ -28,25 +28,33 @@ export class TimeoutAbort {
     #responseTimer: Timer | undefined;
     #disposed = false;
     #responded = false;
+    #responseEnded = false;
+    #cancelUpload: ((reason: unknown) => void) | undefined;
 
     readonly #onAbort = (): void => {
-        this.dispose();
+        // Let `fetch` handle the abort first. In Node.js, it does not catch the error if the upload has already failed.
+        queueMicrotask(() => {
+            this.cancel(this.#signal.reason);
+        });
     };
 
-    /** Combines `signals` into `signal`, and starts the request timer if `requestTimeout` is set. */
+    /**
+     * Combines `callerSignal` into `signal`, and starts the request timer if `requestTimeout` is
+     * set.
+     */
     constructor(
         requestTimeout: number | undefined,
         idleTimeout: number | undefined,
         responseTimeout: number | null | undefined,
-        signals: AbortSignal[],
+        callerSignal: AbortSignal | undefined,
     ) {
         this.#idleTimeout = idleTimeout;
         this.#responseTimeout = responseTimeout;
 
-        if (signals.length === 0) {
+        if (typeof callerSignal === "undefined") {
             this.#signal = this.#controller.signal;
         } else {
-            this.#signal = AbortSignal.any([this.#controller.signal, ...signals]);
+            this.#signal = AbortSignal.any([this.#controller.signal, callerSignal]);
 
             if (this.#signal.aborted) {
                 this.#disposed = true;
@@ -54,7 +62,7 @@ export class TimeoutAbort {
                 return;
             }
 
-            // The listener must be removed in `dispose`, otherwise the combined signal is never garbage collected.
+            // The listener must be removed when it is not needed, otherwise the combined signal is never garbage collected.
             this.#signal.addEventListener("abort", this.#onAbort, { once: true });
         }
 
@@ -67,9 +75,14 @@ export class TimeoutAbort {
         }
     }
 
-    /** The signal which is aborted when a timer fires or one of the given signals is aborted. */
+    /** The signal which is aborted when a timer fires or the signal of the caller is aborted. */
     get signal(): AbortSignal {
         return this.#signal;
+    }
+
+    /** Whether the response headers are received. */
+    get responded(): boolean {
+        return this.#responded;
     }
 
     /**
@@ -146,11 +159,66 @@ export class TimeoutAbort {
 
         this.clearIdleTimeout();
         this.#clearResponseTimeout();
+        this.#removeUnneededListener();
+    }
+
+    /**
+     * Ends the response because all of it is received.
+     *
+     * If the upload is not finished, the request timer and the idle timer watch it until it ends.
+     */
+    endResponse(): void {
+        if (typeof this.#cancelUpload === "undefined") {
+            this.dispose();
+
+            return;
+        }
+
+        // Do not cancel the upload here, because HTTP/2 can continue it after the response ends.
+        this.#responseEnded = true;
+
+        this.resetIdleTimeout();
+    }
+
+    /**
+     * Registers an upload, so `cancelUpload` is called when `signal` is aborted or `cancel` is
+     * called before `endUpload`.
+     *
+     * It is called immediately if `signal` is already aborted.
+     */
+    startUpload(cancelUpload: (reason: unknown) => void): void {
+        if (this.#signal.aborted) {
+            cancelUpload(this.#signal.reason);
+        } else {
+            this.#cancelUpload = cancelUpload;
+        }
+    }
+
+    /** Ends the upload, so it is not canceled anymore. */
+    endUpload(): void {
+        this.#cancelUpload = undefined;
+
+        if (this.#responseEnded) {
+            this.dispose();
+        } else {
+            this.#removeUnneededListener();
+        }
+    }
+
+    /** Disposes this instance, and cancels the upload if it is not finished. */
+    cancel(reason: unknown): void {
+        // `dispose` forgets the upload, so take it first.
+        const cancelUpload = this.#cancelUpload;
+
+        this.dispose();
+
+        cancelUpload?.(reason);
     }
 
     /** Stops all timers without aborting `signal`. The timers cannot be started again after this. */
     dispose(): void {
         this.#disposed = true;
+        this.#cancelUpload = undefined;
 
         this.#signal.removeEventListener("abort", this.#onAbort);
 
@@ -172,9 +240,21 @@ export class TimeoutAbort {
         }
     }
 
-    #abort(reason: TimeoutError): void {
-        this.dispose();
+    // A response body may never be read, so a long-lived signal must not keep this instance until then.
+    // Reading the response body stops the timers by itself when `signal` is aborted.
+    #removeUnneededListener(): void {
+        if (
+            this.#responded &&
+            typeof this.#requestTimer === "undefined" &&
+            typeof this.#cancelUpload === "undefined"
+        ) {
+            this.#signal.removeEventListener("abort", this.#onAbort);
+        }
+    }
 
+    #abort(reason: TimeoutError): void {
         this.#controller.abort(reason);
+
+        this.cancel(reason);
     }
 }
